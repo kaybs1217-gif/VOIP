@@ -1,0 +1,125 @@
+// server.js - WebRTC Signaling Server
+const express = require('express');
+const http = require('http');
+const socketIO = require('socket.io');
+const cors = require('cors');
+
+const app = express();
+app.use(cors());
+
+const server = http.createServer(app);
+const io = socketIO(server, {
+  cors: { 
+    origin: '*',
+    methods: ['GET', 'POST']
+  }
+});
+
+// Store active users and their socket connections
+const activeUsers = new Map();
+const activeCalls = new Map();
+
+io.on('connection', (socket) => {
+  console.log('User connected:', socket.id);
+
+  // Register user when they connect
+  socket.on('register', (userData) => {
+    activeUsers.set(userData.userId, {
+      socketId: socket.id,
+      email: userData.email,
+      name: userData.name
+    });
+    console.log('User registered:', userData.email);
+  });
+
+  // Handle call offer (initiating a call)
+  socket.on('call-offer', async (data) => {
+    console.log('Call offer from:', data.callerId, 'to:', data.recipientNumber);
+    
+    const recipientSocket = activeUsers.get(data.recipientId);
+    if (recipientSocket) {
+      io.to(recipientSocket.socketId).emit('incoming-call', {
+        from: data.callerId,
+        fromName: data.callerName,
+        offer: data.offer
+      });
+      
+      activeCalls.set(data.callId, {
+        caller: data.callerId,
+        recipient: data.recipientId,
+        startTime: Date.now()
+      });
+    } else {
+      // Recipient not online
+      socket.emit('call-failed', {
+        reason: 'Recipient not available'
+      });
+    }
+  });
+
+  // Handle call answer
+  socket.on('call-answer', (data) => {
+    console.log('Call answered by:', data.recipientId);
+    
+    const callerSocket = activeUsers.get(data.callerId);
+    if (callerSocket) {
+      io.to(callerSocket.socketId).emit('call-answered', {
+        answer: data.answer
+      });
+    }
+  });
+
+  // Handle ICE candidates for WebRTC connection
+  socket.on('ice-candidate', (data) => {
+    const targetSocket = activeUsers.get(data.targetId);
+    if (targetSocket) {
+      io.to(targetSocket.socketId).emit('ice-candidate', {
+        candidate: data.candidate,
+        from: data.fromId
+      });
+    }
+  });
+
+  // Handle call end
+  socket.on('end-call', (data) => {
+    console.log('Call ended:', data.callId);
+    
+    if (data.recipientId) {
+      const recipientSocket = activeUsers.get(data.recipientId);
+      if (recipientSocket) {
+        io.to(recipientSocket.socketId).emit('call-ended', {
+          from: data.callerId
+        });
+      }
+    }
+    
+    activeCalls.delete(data.callId);
+  });
+
+  // Handle disconnect
+  socket.on('disconnect', () => {
+    console.log('User disconnected:', socket.id);
+    
+    // Find and remove user
+    activeUsers.forEach((user, userId) => {
+      if (user.socketId === socket.id) {
+        activeUsers.delete(userId);
+        console.log('Removed user:', userId);
+      }
+    });
+  });
+});
+
+// Health check endpoint
+app.get('/health', (req, res) => {
+  res.json({ 
+    status: 'ok',
+    activeUsers: activeUsers.size,
+    activeCalls: activeCalls.size
+  });
+});
+
+const PORT = process.env.PORT || 3001;
+server.listen(PORT, () => {
+  console.log(`🚀 Signaling server running on port ${PORT}`);
+  console.log(`📡 WebSocket ready for connections`);
